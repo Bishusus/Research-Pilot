@@ -319,6 +319,25 @@ export interface ReportSection {
   bullets?: string[];
 }
 
+export interface DimensionDetail {
+  key: string;
+  label: string;
+  score: number;
+  explanation: string;
+  problems: string[];
+  examples: string[];
+  recommendations: string[];
+  source: string;
+}
+
+export interface EvaluationAction {
+  priority: number;
+  severity: 'critical' | 'major' | 'minor';
+  issue: string;
+  recommendedChange: string;
+  affectedSections: string[];
+}
+
 export interface ReportEvaluation {
   evaluationId?: string | null;
   overallScore: number;
@@ -336,12 +355,33 @@ export interface ReportEvaluation {
   identifiedIssues: string[];
   improvementSuggestions: string[];
   criticalFailures: string[];
+  strengths?: string[];
+  weaknesses?: string[];
+  findings?: { critical?: string[]; major?: string[]; minor?: string[] };
+  dimensionDetails?: DimensionDetail[];
+  revisionPriority?: EvaluationAction[];
   deterministicChecks: Record<string, unknown>;
   passed: boolean;
   attempt: number;
   evaluator: string;
   disclaimer: string;
   createdAt?: string | null;
+}
+
+export interface ReferenceSummary {
+  discovered: number;
+  verified: number;
+  partiallyVerified?: number;
+  accepted: number;
+  withEvidence: number;
+  usedInFindings: number;
+  citedInReport: number;
+  unused: number;
+  unusedReferences?: { id: string; title: string; url: string; number?: number | null; reason: string }[];
+  duplicates: number;
+  duplicateGroups?: { duplicateId: string; duplicateTitle: string; keptId: string; matchedBy: string }[];
+  invalid: number;
+  excluded: number;
 }
 
 export interface Report {
@@ -358,6 +398,8 @@ export interface Report {
   readingTimeMinutes: number;
   version: number;
   evaluation?: ReportEvaluation | null;
+  evaluationHistory?: ReportEvaluation[];
+  referenceSummary?: ReferenceSummary | null;
   revisionCount?: number;
 }
 

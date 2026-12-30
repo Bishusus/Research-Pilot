@@ -12,6 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.agents.quality import ReportQualityEvaluator
+from app.agents.verifier import is_unusable_page
+from app.agents.references import (
+    build_reference_summary,
+    cited_source_ids,
+    extract_doi,
+    find_duplicate_sources,
+)
 from app.agents.writer import SECTION_TITLES, WriterAgent, validate_report_draft
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError, BadRequestError, ConflictError, LLMError, NotFoundError, WorkflowError
@@ -41,7 +48,7 @@ from app.services.progress import STAGE_INDEX, STAGES, ProgressService, stage_pr
 from app.services.research_service import accepted_sources, build_plan_schema, load_research
 from app.services.workflow_manager import WorkflowManager
 from app.utils.ids import new_id
-from app.utils.text import ensure_utc, iso, iso_required, sanitize_citations, utcnow
+from app.utils.text import CITATION_PATTERN, ensure_utc, iso, iso_required, sanitize_citations, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +56,18 @@ EXPORT_MEDIA_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
+
+
+def _collect_finding_source_ids(result: dict[str, Any], claims: list[dict[str, Any]]) -> set[str]:
+    ids: set[str] = set()
+    for key in ("findings", "keyDiscoveries", "statistics", "contradictions"):
+        for item in result.get(key) or []:
+            ids.update(str(value) for value in (item.get("sourceIds") or item.get("source_ids") or []))
+    for item in result.get("questionFindings") or []:
+        ids.update(str(value) for value in (item.get("supportingSourceIds") or item.get("supporting_source_ids") or []))
+    for claim in claims or []:
+        ids.update(str(value) for value in (claim.get("sourceIds") or claim.get("source_ids") or []))
+    return ids
 
 
 def count_words(sections: list[ReportSection]) -> int:
@@ -95,8 +114,26 @@ def report_to_schema(report: Report) -> ReportSchema:
         reading_time_minutes=_reading_time(word_count),
         version=int(report.version or 1),
         evaluation=evaluation_schema,
+        evaluation_history=_evaluation_history_schema(report),
+        reference_summary=dict((report.content or {}).get("referenceSummary") or {}),
         revision_count=int(report.revision_count or 0),
     )
+
+
+def _evaluation_history_schema(report: Report) -> list[ReportEvaluationSchema]:
+    content = report.content or {}
+    history = content.get("evaluationHistory")
+    if not isinstance(history, list) or not history:
+        history = [content.get("evaluation")] if isinstance(content.get("evaluation"), dict) else []
+    parsed: list[ReportEvaluationSchema] = []
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        try:
+            parsed.append(ReportEvaluationSchema.model_validate(item))
+        except Exception:  # noqa: BLE001 - skip malformed historical attempt
+            logger.warning("Skipped a malformed evaluation history entry for report %s", report.id)
+    return parsed
 
 
 def references_from_report(report: Report) -> list[dict[str, Any]]:
@@ -119,6 +156,12 @@ def references_from_report(report: Report) -> list[dict[str, Any]]:
                     "snippet": ref.get("snippet") or "",
                     "credibilityScore": ref.get("credibilityScore"),
                     "credibilityLevel": ref.get("credibilityLevel"),
+                    "publisher": ref.get("publisher"),
+                    "doi": ref.get("doi"),
+                    "retrievedAt": ref.get("retrievedAt"),
+                    "sourceType": ref.get("sourceType"),
+                    "verificationStatus": ref.get("verificationStatus"),
+                    "citationCount": ref.get("citationCount"),
                 }
             )
         if cleaned:
@@ -247,9 +290,46 @@ class ReportService:
                 config = ResearchConfigSchema.model_validate(research.config)
                 plan_payload = build_plan_schema(research).model_dump(by_alias=True, exclude={"config"})
                 result_payload = dict(research.result)
-                sources = accepted_sources(research)
+                accepted = accepted_sources(research)
+                # Never cite pages that are browser challenge or error pages, even if accepted earlier.
+                sources = [
+                    source
+                    for source in accepted
+                    if not is_unusable_page(source.title, source.extracted_content)
+                    and "browser challenge" not in str((source.verification or {}).get("notes") or "").lower()
+                ]
                 if not sources:
                     raise ConflictError("No accepted sources are available to cite in the report.")
+                evidence_rows = list(
+                    (
+                        await session.execute(
+                            select(EvidenceItem)
+                            .where(EvidenceItem.research_id == research_id)
+                            .order_by(EvidenceItem.created_at.asc())
+                        )
+                    ).scalars()
+                )
+                evidence_by_source: dict[str, list[dict[str, Any]]] = {}
+                evidence_source_ids: set[str] = set()
+                for row in evidence_rows:
+                    evidence_source_ids.add(row.source_id)
+                    evidence_by_source.setdefault(row.source_id, []).append(
+                        {
+                            "evidenceId": row.id,
+                            "claim": row.claim,
+                            "supporting_text": row.supporting_text,
+                            "evidence_type": row.evidence_type,
+                            "numerical_value": row.numerical_value,
+                            "unit": row.unit,
+                            "population_or_sample": row.population_or_sample,
+                            "sample_size": row.sample_size,
+                            "comparison_group": row.comparison_group,
+                            "methodology": row.methodology,
+                            "limitations": row.limitations,
+                            "publication_date": iso(row.publication_date),
+                            "confidence": row.confidence,
+                        }
+                    )
                 references = [
                     {
                         "number": index,
@@ -259,14 +339,32 @@ class ReportService:
                         "domain": source.domain,
                         "author": source.author,
                         "publishedAt": iso(source.published_date),
+                        "retrievedAt": iso(source.created_at),
+                        "publisher": (source.verification or {}).get("verified_publisher"),
+                        "doi": extract_doi(source.url),
+                        "sourceType": source.source_type,
+                        "verificationStatus": source.verification_status,
                         "snippet": source.snippet,
                         "extractedContent": source.extracted_content,
                         "credibilityScore": (source.credibility_assessment or {}).get("credibility_score"),
                         "credibilityLevel": (source.credibility_assessment or {}).get("credibility_level"),
                         "sourceClass": (source.credibility_assessment or {}).get("source_class"),
+                        "evidence": evidence_by_source.get(source.id, []),
                     }
                     for index, source in enumerate(sources, start=1)
                 ]
+                source_rows = [
+                    {
+                        "id": source.id,
+                        "title": source.title,
+                        "url": source.url,
+                        "accepted": bool(source.accepted),
+                        "verificationStatus": source.verification_status,
+                        "verification": source.verification or {},
+                    }
+                    for source in research.sources
+                ]
+                duplicate_groups = find_duplicate_sources(source_rows)
                 claim_rows = list(
                     (
                         await session.execute(
@@ -289,13 +387,7 @@ class ReportService:
                     }
                     for row in claim_rows
                 ]
-                evidence_count = int(
-                    (
-                        await session.execute(
-                            select(func.count()).select_from(EvidenceItem).where(EvidenceItem.research_id == research_id)
-                        )
-                    ).scalar_one()
-                )
+                evidence_count = len(evidence_rows)
 
                 verification_counts = Counter(
                     (source.verification or {}).get("status") or source.verification_status for source in research.sources
@@ -377,6 +469,8 @@ class ReportService:
             evaluation = dict(final_state.get("evaluation") or {})
             evaluation_history = list(final_state.get("evaluation_history") or [])
             attempt_count = int(final_state.get("attempt") or 1)
+            final_references = list(final_state.get("references") or references)
+            unused_references = list(final_state.get("unused_references") or [])
             if critical_failures or not final_state.get("draft"):
                 message = (
                     f"The report failed critical validation after {attempt_count} attempt(s): "
@@ -387,12 +481,36 @@ class ReportService:
                 raise error
             try:
                 draft = ReportDraft.model_validate(final_state["draft"])
-                validation = validate_report_draft(draft, len(references))
+                validation = validate_report_draft(draft, len(final_references))
             except Exception as exc:  # noqa: BLE001 - never save an invalid draft
                 await self._mark_generation_failed(research_id, exc)
                 if isinstance(exc, AppError):
                     raise
                 raise WorkflowError(f"The evaluated report draft could not be saved: {exc}") from exc
+
+            citation_counts: Counter[int] = Counter()
+            for item in validation.sections:
+                for text in list(item["content"]) + list(item.get("bullets") or []):
+                    citation_counts.update(int(match.group(1)) for match in CITATION_PATTERN.finditer(str(text)))
+            unused_with_reason = [
+                {
+                    "id": ref.get("id"),
+                    "title": ref.get("title"),
+                    "url": ref.get("url"),
+                    "number": ref.get("number"),
+                    "reason": "Accepted and available for the writer, but the final report does not cite this source.",
+                }
+                for ref in unused_references
+            ]
+            finding_source_ids = _collect_finding_source_ids(result_payload, claims)
+            reference_summary = build_reference_summary(
+                sources=source_rows,
+                evidence_source_ids=evidence_source_ids,
+                finding_source_ids=finding_source_ids,
+                cited_source_ids=[str(ref["id"]) for ref in final_references],
+                duplicate_groups=duplicate_groups[1],
+                unused=unused_with_reason,
+            )
 
             try:
                 report_id = new_id("rep")
@@ -421,13 +539,21 @@ class ReportService:
                             "domain": ref["domain"],
                             "author": ref.get("author"),
                             "publishedAt": ref.get("publishedAt"),
+                            "retrievedAt": ref.get("retrievedAt"),
+                            "publisher": ref.get("publisher"),
+                            "doi": ref.get("doi"),
+                            "sourceType": ref.get("sourceType"),
+                            "verificationStatus": ref.get("verificationStatus"),
                             "snippet": ref.get("snippet") or "",
                             "credibilityScore": ref.get("credibilityScore"),
                             "credibilityLevel": ref.get("credibilityLevel"),
                             "sourceClass": ref.get("sourceClass"),
+                            "citationCount": int(citation_counts.get(index, 0)),
                         }
-                        for index, ref in enumerate(references, start=1)
+                        for index, ref in enumerate(final_references, start=1)
                     ]
+                    history_with_time = [{**item, "created_at": iso_required(now)} for item in evaluation_history]
+                    final_evaluation = history_with_time[-1] if history_with_time else {**evaluation, "created_at": iso_required(now)}
                     report = Report(
                         id=report_id,
                         research_id=research_id,
@@ -437,18 +563,20 @@ class ReportService:
                         content={
                             "generatedAt": iso_required(now),
                             "references": snapshot_references,
+                            "referenceSummary": reference_summary,
                             "inlineCitationCount": validation.citation_count,
                             "invalidCitationsRemoved": validation.invalid_citations_removed,
                             "sectionOrder": [item["section_key"] for item in sections_data],
-                            "evaluation": {**evaluation, "created_at": iso_required(now)},
+                            "evaluation": final_evaluation,
+                            "evaluationHistory": history_with_time,
                             "revisionCount": max(0, attempt_count - 1),
                         },
                         status="completed",
                         saved=False,
                         version=1,
                         word_count=word_count,
-                        reference_ids=[ref["id"] for ref in references],
-                        evaluation={**evaluation, "created_at": iso_required(now)},
+                        reference_ids=[ref["id"] for ref in final_references],
+                        evaluation=final_evaluation,
                         revision_count=max(0, attempt_count - 1),
                     )
                     for item in sections_data:
@@ -482,6 +610,11 @@ class ReportService:
                                 identified_issues=list(item.get("identified_issues") or []),
                                 improvement_suggestions=list(item.get("improvement_suggestions") or []),
                                 critical_failures=list(item.get("critical_failures") or []),
+                                strengths=list(item.get("strengths") or []),
+                                weaknesses=list(item.get("weaknesses") or []),
+                                findings=dict(item.get("findings") or {}),
+                                dimension_details=list(item.get("dimension_details") or []),
+                                revision_priority=list(item.get("revision_priority") or []),
                                 deterministic_checks=dict(item.get("deterministic_checks") or {}),
                                 evaluator=str(item.get("evaluator") or "deterministic+llm"),
                             )
@@ -516,7 +649,8 @@ class ReportService:
                     activity=(
                         "system",
                         "Report ready",
-                        f"Generated a {len(validation.sections)}-section report with {validation.citation_count} inline citations from {len(references)} accepted sources. "
+                        f"Generated a {len(validation.sections)}-section report with {validation.citation_count} inline citations from {len(final_references)} cited sources. "
+                        f"{len(unused_with_reason)} accepted source(s) were not cited and are excluded from the reference list. "
                         f"Quality evaluation: {evaluation.get('overall_score', 0)}/100 after {attempt_count} attempt(s); "
                         f"{len(evaluation.get('identified_issues') or [])} issue(s) remain documented.",
                     ),
@@ -728,6 +862,11 @@ class ReportService:
                     "identified_issues": list(row.identified_issues or []),
                     "improvement_suggestions": list(row.improvement_suggestions or []),
                     "critical_failures": list(row.critical_failures or []),
+                    "strengths": list(row.strengths or []),
+                    "weaknesses": list(row.weaknesses or []),
+                    "findings": dict(row.findings or {}),
+                    "dimension_details": list(row.dimension_details or []),
+                    "revision_priority": list(row.revision_priority or []),
                     "deterministic_checks": dict(row.deterministic_checks or {}),
                     "passed": bool(row.passed),
                     "attempt": int(row.attempt or 1),

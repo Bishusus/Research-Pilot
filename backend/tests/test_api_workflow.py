@@ -196,7 +196,15 @@ async def test_complete_research_workflow(env) -> None:
     headings = {section["id"]: section["title"] for section in report["sections"]}
     assert headings["findings"] == "Main Research Findings"
     assert headings["analysis"] == "Detailed Analysis"
-    assert len(report["referenceIds"]) == project["metrics"]["sourcesAccepted"]
+    # The final reference list contains only sources cited in the report text.
+    assert 1 <= len(report["referenceIds"]) <= project["metrics"]["sourcesAccepted"]
+    summary = report["referenceSummary"]
+    assert summary["discovered"] == project["metrics"]["sourcesDiscovered"]
+    assert summary["accepted"] == project["metrics"]["sourcesAccepted"]
+    assert summary["citedInReport"] == len(report["referenceIds"])
+    assert summary["unused"] == summary["accepted"] - summary["citedInReport"]
+    assert len(summary["unusedReferences"]) == summary["unused"]
+    assert summary["withEvidence"] <= summary["accepted"]
     assert report["wordCount"] > 100
     assert report["readingTimeMinutes"] >= 1
     assert report["version"] == 1

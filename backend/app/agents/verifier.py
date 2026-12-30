@@ -19,6 +19,21 @@ PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("tool_override", re.compile(r"\b(call|invoke|execute)\b.{0,30}\b(tool|function|command|shell)\b", re.I)),
 ]
 
+CHALLENGE_PATTERN = re.compile(
+    r"(?:client challenge|checking your browser|verify (?:that )?you are human|verify you are human|"
+    r"enable javascript and cookies|just a moment\.\.\.|access denied|attention required|captcha|"
+    r"required part of this site couldn[’']?t load|browser (?:check|is not supported)|403 forbidden|"
+    r"request blocked|page (?:could not be )?found|404 not found)",
+    re.I,
+)
+
+
+def is_unusable_page(title: str | None, text: str | None) -> bool:
+    """Detect browser challenge pages, access walls and error pages that are not article content."""
+    head = f"{title or ''} {(text or '')[:600]}"
+    return bool(CHALLENGE_PATTERN.search(head))
+
+
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "which", "how", "are",
     "was", "were", "will", "can", "could", "should", "would", "their", "there", "have", "has", "been",
@@ -70,6 +85,13 @@ def verify_source(
     if not accessible:
         notes.append(f"Page could not be fully read ({scrape_error or extraction_status}).")
 
+    blocked_page = is_unusable_page(
+        str(source.get("title") or metadata.get("page_title") or ""),
+        extracted or snippet,
+    )
+    if blocked_page:
+        accessible = False
+        notes.append("Page returned a browser challenge, access wall or error page; readable article content was not available.")
     content_available = accessible and len(extracted) >= min_content_chars
     if accessible and not content_available:
         notes.append(f"Page contained less than {min_content_chars} characters of readable text.")
@@ -105,7 +127,9 @@ def verify_source(
 
     if accessible and content_available:
         status = "verified"
-    elif accessible or bool(snippet) or bool(canonical):
+    elif (accessible or bool(snippet) or bool(canonical)) and not blocked_page:
+        status = "partially_verified"
+    elif blocked_page and bool(canonical):
         status = "partially_verified"
     else:
         status = "unverified"

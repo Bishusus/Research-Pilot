@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from app.core.errors import LLMError
+from app.core.errors import LLMError, LLMOutputTruncatedError
 from app.llm.model import StructuredLLM
 from app.llm.prompts import (
     REPORT_REVISION_SYSTEM,
@@ -204,12 +204,13 @@ class WriterAgent:
         workflow_context: dict[str, Any] | None = None,
     ) -> tuple[ReportDraft, ReportValidation]:
         last_error: Exception | None = None
+        use_compact = False
         for _attempt in range(3):
             try:
                 draft = await self.llm.structured(
                     ReportDraft,
                     system=WRITER_SYSTEM,
-                    user=writer_prompt(config, plan, result, references, claims, workflow_context),
+                    user=writer_prompt(config, plan, result, references, claims, workflow_context, compact=use_compact),
                 )
                 if not draft.research_objectives.paragraphs:
                     draft.research_objectives.paragraphs = [
@@ -223,6 +224,14 @@ class WriterAgent:
                 add_supporting_citations(draft, references, result, claims)
                 validation = validate_report_draft(draft, len(references))
                 return draft, validation
+            except LLMOutputTruncatedError as exc:
+                last_error = exc
+                if use_compact:
+                    raise
+                use_compact = True
+                logging.getLogger(__name__).warning(
+                    "Report draft hit the output limit on attempt %s; retrying once in compact mode.", _attempt + 1
+                )
             except LLMError as exc:
                 last_error = exc
                 logging.getLogger(__name__).warning("Report draft validation failed on attempt %s: %s", _attempt + 1, exc)
@@ -243,6 +252,7 @@ class WriterAgent:
     ) -> tuple[ReportDraft, ReportValidation]:
         """Rewrite the whole report after a failed quality evaluation. Bounded by the caller."""
         last_error: Exception | None = None
+        use_compact = False
         for _attempt in range(2):
             try:
                 draft = await self.llm.structured(
@@ -257,6 +267,7 @@ class WriterAgent:
                         previous_draft.model_dump(by_alias=True),
                         evaluation,
                         workflow_context,
+                        compact=use_compact,
                     ),
                 )
                 if not draft.research_objectives.paragraphs:
@@ -266,6 +277,14 @@ class WriterAgent:
                 add_supporting_citations(draft, references, result, claims)
                 validation = validate_report_draft(draft, len(references))
                 return draft, validation
+            except LLMOutputTruncatedError as exc:
+                last_error = exc
+                if use_compact:
+                    raise
+                use_compact = True
+                logging.getLogger(__name__).warning(
+                    "Report revision hit the output limit on attempt %s; retrying once in compact mode.", _attempt + 1
+                )
             except LLMError as exc:
                 last_error = exc
                 logging.getLogger(__name__).warning(

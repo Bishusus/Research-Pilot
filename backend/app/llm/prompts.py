@@ -297,7 +297,7 @@ Hard rules:
 8. Every major finding must connect to its supporting evidence and sources. Do not repeat the same paragraph across sections; each section must add new analysis.
 9. Bold lead-ins are allowed with **bold text**. Do not use Markdown headings inside paragraphs.
 10. Each section has a list of paragraphs and an optional short list of bullets. Do not repeat the section heading inside the paragraphs.
-11. Methodology must describe only the recorded workflow procedures. Never mention a literature review, interviews, surveys you conducted, experiments, primary data collection or statistical analysis that was not recorded.
+11. Methodology must describe only the recorded workflow procedures. Do not write the phrases "literature review", "systematic review", "meta-analysis", "primary data collection", "interviews", "surveys", "experiments" or "statistical analysis" in the methodology, even to deny them. Describe the process instead as question-driven web search, source verification, screening, evidence extraction, coverage checking, synthesis and citation validation.
 12. Use the numbered references to support distinct factual claims. Do not cite the same source for nearly every statement when other relevant references exist. Place each citation directly after the claim it supports; do not dump several references at the end of a paragraph without a clear link to individual claims.
 13. Clearly distinguish evidence-based conclusions from interpretations. When evidence is weak, conflicting or missing, use qualified language (for example "the reviewed evidence suggests") and say what is not established.
 """
@@ -310,6 +310,8 @@ def writer_prompt(
     references: list[dict[str, Any]],
     claims: list[dict[str, Any]] | None = None,
     workflow_context: dict[str, Any] | None = None,
+    *,
+    compact: bool = False,
 ) -> str:
     depth_specs = {
         "quick": ("roughly 700–950 words", 550),
@@ -317,6 +319,8 @@ def writer_prompt(
         "comprehensive": ("roughly 1,800–2,200 words", 1700),
     }
     sections_target, minimum_words = depth_specs[config.depth]
+    if compact:
+        sections_target = f"roughly {minimum_words}–{minimum_words + 300} words total"
     lines = [
         "Produce the final research report from this material.",
         "",
@@ -446,6 +450,13 @@ def writer_prompt(
             "Use multiple distinct numbered references where the evidence supports them; every reference number in the text must point to a source mapped to validated evidence.",
         ]
     )
+    if compact:
+        lines.append(
+            "COMPACT MODE: the previous response hit the output limit. Return valid JSON only and avoid repetition. "
+            "Use one paragraph of 60–100 words per section; findings, analysis and discussion may use up to three paragraphs when needed. "
+            f"Use at most 3 bullets per section. Total length must be at least {minimum_words} words and at most {minimum_words + 300} words. "
+            "Keep every required section name, citations [[n]] and all factual qualifications."
+        )
     return "\n".join(lines)
 
 
@@ -516,26 +527,36 @@ def section_regeneration_prompt(
 
 
 REPORT_EVALUATOR_SYSTEM = f"""You are an independent research quality reviewer for ResearchPilot.
-Evaluate the supplied report against the research brief, validated findings, claims and references.
+Evaluate the supplied report against the research brief, research questions, stored evidence records, claims and references.
+Use the underlying evidence records, not only the report text.
 
 {UNTRUSTED_DATA_RULE}
 
-Scoring (0–100):
+Scoring (0–100) for each dimension (keys must match these names in dimension_feedback):
 - relevance_score: does the report answer the original topic and objectives?
 - coverage_score: are all research questions addressed, including insufficient/conflicting ones?
-- evidence_score: are findings supported by credible evidence and mapped to references?
-- citation_score: do citations appear to support the associated claims?
-- analytical_depth_score: does the report provide analysis beyond repeating findings?
+- evidence_score: are findings supported by the stored evidence and mapped to references?
+- citation_score: do citations support the associated claims?
+- analytical_depth_score: does the report compare, interpret and synthesize evidence beyond summarizing sources?
 - consistency_score: are findings logically consistent and are contradictions preserved?
-- writing_quality_score: readable, non-repetitive, free of filler.
-- statistical_reliability_score: are numerical claims contextualized and traceable?
-- completeness_score: are all required sections complete?
-- source_quality_score: are the cited sources credible and appropriate for the claims (academic, institutional, industry, news, opinion)?
-- methodological_transparency_score: does the methodology clearly describe the recorded research process so a reader could reproduce it?
-- identified_issues: concrete weaknesses only; do not invent issues.
-- improvement_suggestions: concrete, actionable revisions.
+- writing_quality_score: readable, coherent, non-repetitive, free of filler.
+- statistical_reliability_score: are numerical claims traceable and contextualized (population, sample, period, units, method, limitations)?
+- completeness_score: are all required sections complete and all important aspects covered?
+- source_quality_score: are the cited sources credible, relevant, independent and authoritative?
+- methodological_transparency_score: does the methodology describe the recorded research process accurately?
 
-Important: your scores are advisory judgements, not proof of factual correctness. Deterministic checks already verified citation ranges and number traceability. Be strict about generic filler, repeated paragraphs and claims that are not in the supplied evidence.
+Additional output:
+- strengths: concrete report strengths (do not invent).
+- weaknesses: concrete weaknesses.
+- critical_issues: factual errors, broken citation mappings or unsupported claims that must be fixed.
+- major_issues: issues that significantly affect research quality.
+- minor_issues: presentation or clarity issues.
+- identified_issues: all concrete weaknesses, without duplicates.
+- improvement_suggestions: concrete, actionable revisions.
+- dimension_feedback: up to 11 items, one per dimension, each with dimension (snake_case key such as citation_accuracy or score name), explanation, problems, examples from the report, recommendations. Keep each field short.
+
+Prioritise factual accuracy and research reliability over cosmetic writing issues. Do not award high scores for length, structure or confident tone.
+Your scores are advisory judgements, not proof of factual correctness. Deterministic checks are authoritative for citation integrity, reference metadata, numerical traceability and coverage records; never claim those checks passed when their results list problems.
 """
 
 
@@ -544,33 +565,69 @@ def report_evaluation_prompt(
     draft: dict[str, Any],
     references: list[dict[str, Any]],
     deterministic: dict[str, Any],
+    result: dict[str, Any] | None = None,
+    claims: list[dict[str, Any]] | None = None,
 ) -> str:
     lines = [
         f"Research topic: {config.topic}",
         f"Research objectives: {config.objectives}",
         f"Target audience: {config.target_audience}",
         f"Report type: {config.report_type}",
-        "",
-        "Report draft (JSON):",
-        str(draft)[:24000],
-        "",
-        f"References ({len(references)}):",
     ]
+    result = result or {}
+    question_findings = result.get("questionFindings") or []
+    coverage = {str(row.get("questionId") or ""): row for row in (result.get("coverage") or [])}
+    if question_findings or coverage:
+        lines.append("Research questions and recorded coverage:")
+        for item in question_findings:
+            qid = str(item.get("questionId") or "")
+            row = coverage.get(qid) or {}
+            lines.append(
+                f"- {qid}: coverage={row.get('status') or item.get('coverageStatus') or 'unknown'}; "
+                f"answered={item.get('answered')}; finding={str(item.get('findings') or '')[:260]}"
+            )
+        for qid, row in coverage.items():
+            if not any(str(item.get("questionId") or "") == qid for item in question_findings):
+                lines.append(f"- {qid}: coverage={row.get('status') or 'unknown'}; no synthesized finding")
+    if result.get("contradictions"):
+        lines.append("Synthesis contradictions:")
+        for item in result.get("contradictions") or []:
+            lines.append(f"- {item.get('title')}: {str(item.get('description') or '')[:220]}")
+    if claims:
+        lines.append("Claims and supporting records:")
+        for claim in claims[:20]:
+            lines.append(
+                f"- {str(claim.get('claimText') or '')[:200]} | status={claim.get('verificationStatus')} | "
+                f"evidence={', '.join(claim.get('evidenceIds') or []) or 'none'} | sources={', '.join(claim.get('sourceIds') or []) or 'none'}"
+            )
+    lines.extend(["", "Report draft (JSON):", str(draft)[:20000], "", f"References ({len(references)}):"])
     for index, reference in enumerate(references, start=1):
         lines.append(
             f"[{index}] {reference.get('title')} — {reference.get('domain')} | ID: {reference.get('id')} | "
-            f"Excerpt: {_external(reference.get('extractedContent') or reference.get('snippet'), 600)}"
+            f"type={reference.get('sourceType') or 'unknown'} | verification={reference.get('verificationStatus') or 'unknown'} | "
+            f"publisher={reference.get('publisher') or 'unavailable'} | doi={reference.get('doi') or 'unavailable'}"
         )
+        lines.append(f"    Excerpt: {_external(reference.get('extractedContent') or reference.get('snippet'), 450)}")
+        for evidence_item in (reference.get("evidence") or [])[:2]:
+            lines.append(
+                "    Evidence: "
+                + str(evidence_item.get("claim") or "")[:180]
+                + f" | value={evidence_item.get('numerical_value') or 'none'} {evidence_item.get('unit') or ''}"
+                + f" | population={str(evidence_item.get('population_or_sample') or 'unavailable')[:80]}"
+                + f" | sample={str(evidence_item.get('sample_size') or 'unavailable')[:60]}"
+                + f" | method={str(evidence_item.get('methodology') or 'unavailable')[:80]}"
+                + f" | limitations={str(evidence_item.get('limitations') or 'unavailable')[:80]}"
+            )
     lines.extend(
         [
             "",
-            "Deterministic validation results (authoritative for citations, structure and numeric traceability):",
+            "Deterministic validation results (authoritative for citations, references, structure, numeric traceability and coverage):",
             f"Scores: {deterministic.get('scores')}",
             f"Issues: {deterministic.get('issues')}",
             f"Critical failures: {deterministic.get('critical_failures')}",
             f"Checks: {deterministic.get('checks')}",
             "",
-            "Return the structured quality evaluation. Do not claim factual correctness as proven.",
+            "Return the structured quality evaluation with strengths, weaknesses, severity-classified issues and dimension feedback. Do not claim factual correctness as proven.",
         ]
     )
     return "\n".join(lines)
@@ -590,6 +647,7 @@ Hard rules:
 6. Never claim procedures that are not listed in the recorded workflow context.
 7. Return the full revised report in the same structured ReportDraft format.
 8. Meet the requested depth and minimum word count. Short or shallow reports fail quality review.
+9. In methodology, never write the phrases "literature review", "systematic review", "meta-analysis", "primary data collection", "interviews", "surveys", "experiments" or "statistical analysis", even to deny them. Use only the recorded workflow procedures.
 """
 
 
@@ -602,8 +660,10 @@ def report_revision_prompt(
     previous_draft: dict[str, Any],
     evaluation: dict[str, Any],
     workflow_context: dict[str, Any] | None = None,
+    *,
+    compact: bool = False,
 ) -> str:
-    base = writer_prompt(config, plan, result, references, claims, workflow_context)
+    base = writer_prompt(config, plan, result, references, claims, workflow_context, compact=compact)
     lines = [
         base,
         "",
@@ -622,4 +682,10 @@ def report_revision_prompt(
         "",
         "Fix every critical failure first, then the identified issues. Keep only grounded claims.",
     ]
+    if compact:
+        lines.append(
+            "COMPACT MODE: the previous response hit the output limit. Return valid JSON only and avoid repetition. "
+            "Use one paragraph of 60–100 words per section; findings, analysis and discussion may use up to three paragraphs. "
+            "Keep every required section and the minimum depth length, and fix every listed critical failure."
+        )
     return "\n".join(lines)

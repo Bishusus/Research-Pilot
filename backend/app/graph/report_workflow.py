@@ -13,7 +13,8 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.quality import ReportQualityEvaluator
-from app.agents.writer import ReportValidation, WriterAgent
+from app.agents.references import prune_unused_references
+from app.agents.writer import ReportValidation, WriterAgent, validate_report_draft
 from app.schemas.planning import ResearchConfigSchema
 from app.schemas.report import ReportDraft
 
@@ -22,6 +23,8 @@ class ReportState(TypedDict, total=False):
     research_id: str
     draft: dict[str, Any] | None
     validation: dict[str, Any] | None
+    references: list[dict[str, Any]] | None
+    unused_references: list[dict[str, Any]] | None
     evaluation: dict[str, Any] | None
     evaluation_history: list[dict[str, Any]]
     attempt: int
@@ -79,8 +82,16 @@ def build_report_graph(deps: ReportWorkflowDeps) -> Any:
                 workflow_context=deps.workflow_context,
             )
             attempt = int(state.get("attempt") or 1) + 1
+        # Keep only cited references and renumber citations consistently before evaluation.
+        draft, active_references, unused_references, _mapping = prune_unused_references(draft, deps.references)
+        if active_references and len(active_references) != len(deps.references):
+            validation = validate_report_draft(draft, len(active_references))
+        elif active_references and active_references != deps.references:
+            validation = validate_report_draft(draft, len(active_references))
         return {
             "draft": draft.model_dump(by_alias=True),
+            "references": active_references,
+            "unused_references": unused_references,
             "validation": {
                 "citation_count": validation.citation_count,
                 "invalid_citations_removed": validation.invalid_citations_removed,
@@ -92,10 +103,11 @@ def build_report_graph(deps: ReportWorkflowDeps) -> Any:
     async def evaluate_report(state: ReportState) -> ReportState:
         draft = ReportDraft.model_validate(state["draft"])
         attempt = int(state.get("attempt") or 1)
+        active_references = state.get("references") or deps.references
         outcome = await deps.evaluator.evaluate(
             deps.config,
             draft,
-            deps.references,
+            active_references,
             deps.result,
             deps.claims,
             attempt=attempt,

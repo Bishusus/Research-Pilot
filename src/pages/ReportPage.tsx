@@ -113,8 +113,7 @@ function ReportViewer({ report }: { report: Report }) {
   const sources = useMemo<Source[]>(() => {
     const pool = project?.sources ?? [];
     const byId = new Map(pool.map((source) => [source.id, source]));
-    const referenced = report.referenceIds.map((sourceId) => byId.get(sourceId)).filter((source): source is Source => Boolean(source));
-    return referenced.length > 0 ? referenced : pool.slice(0, 8);
+    return report.referenceIds.map((sourceId) => byId.get(sourceId)).filter((source): source is Source => Boolean(source));
   }, [project, report.referenceIds]);
 
   const [editMode, setEditMode] = useState(false);
@@ -850,12 +849,61 @@ function ReportViewer({ report }: { report: Report }) {
                       </h2>
                     </div>
 
+                    {report.referenceSummary && (() => {
+                      const summary = report.referenceSummary;
+                      const lifecycle = [
+                        { label: 'Discovered', value: summary.discovered },
+                        { label: 'Verified page', value: summary.verified },
+                        { label: 'Accepted', value: summary.accepted },
+                        { label: 'With evidence', value: summary.withEvidence },
+                        { label: 'Used in findings', value: summary.usedInFindings },
+                        { label: 'Cited in report', value: summary.citedInReport },
+                        { label: 'Unused (excluded)', value: summary.unused },
+                        { label: 'Duplicates', value: summary.duplicates },
+                        { label: 'Invalid URL', value: summary.invalid },
+                      ];
+                      return (
+                        <div className="print-hidden mb-5 rounded-xl border border-border bg-secondary/25 p-4">
+                          <p className="font-sans text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+                            Reference lifecycle
+                          </p>
+                          <dl className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+                            {lifecycle.map((item) => (
+                              <div key={item.label} className="rounded-lg border border-border bg-background/50 px-2.5 py-2">
+                                <dt className="font-sans text-[10.5px] text-muted-foreground">{item.label}</dt>
+                                <dd className="mt-0.5 font-sans text-[15px] font-semibold tabular-nums text-foreground">{item.value}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                          {summary.unusedReferences && summary.unusedReferences.length > 0 && (
+                            <details className="mt-3 rounded-lg border border-border bg-background/40 px-3 py-2">
+                              <summary className="cursor-pointer font-sans text-[11.5px] font-medium text-muted-foreground">
+                                {summary.unusedReferences.length} accepted source{summary.unusedReferences.length === 1 ? '' : 's'} not cited in the final report
+                              </summary>
+                              <ul className="mt-2 list-disc space-y-1 pl-4 font-sans text-[11.5px] leading-relaxed text-muted-foreground">
+                                {summary.unusedReferences.map((item) => (
+                                  <li key={item.id || item.title}>
+                                    {item.title || 'Untitled source'} — {item.reason}
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          )}
+                          {summary.duplicateGroups && summary.duplicateGroups.length > 0 && (
+                            <p className="mt-2 font-sans text-[11.5px] leading-relaxed text-muted-foreground">
+                              Duplicate groups: {summary.duplicateGroups.map((item) => `${item.duplicateTitle || item.duplicateId} (matched by ${item.matchedBy})`).join('; ')}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {sources.length === 0 ? (
                       <p className="font-sans text-[13px] text-muted-foreground">No references are attached to this report.</p>
                     ) : (
                       <>
                         <p className="font-sans text-[12px] leading-relaxed text-muted-foreground">
-                          Numbered references correspond to the citation markers in this report. Select a title to inspect the source.
+                          Only sources cited in the report text are listed. Numbers match the citation markers. Select a title to inspect the source.
                         </p>
                         <ol className="mt-5 space-y-4">
                           {sources.map((source, index) => (

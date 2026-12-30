@@ -91,6 +91,25 @@ def test_verification_handles_invalid_url_and_missing_metadata_without_inventing
     assert any("unavailable" in note for note in missing.notes)
 
 
+def test_verification_rejects_browser_challenge_page_as_unusable_content() -> None:
+    challenge = verify_source(
+        _source(
+            title="Client Challenge",
+            url="https://link.springer.com/article/10.1007/s00001",
+            domain="link.springer.com",
+            extracted_content="A required part of this site couldn’t load. This may be due to a browser extension or network issues.",
+            source_metadata={"extraction_status": "scraped", "page_title": "Client Challenge"},
+        ),
+        question_text="agentic AI software engineering",
+        topic_text="agentic AI",
+    )
+    assert challenge.content_available is False
+    assert challenge.accessible is False
+    assert challenge.status == "partially_verified"
+    assert challenge.supports_research is False
+    assert any("browser challenge" in note for note in challenge.notes)
+
+
 def test_verification_handles_extraction_failure_and_prompt_injection() -> None:
     failed = verify_source(
         _source(
